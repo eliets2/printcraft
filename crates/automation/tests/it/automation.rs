@@ -2037,6 +2037,37 @@ fn the_advertised_redact_mark_schema_offers_every_pattern() {
     }
 }
 
+#[test]
+fn the_advertised_redact_mark_schema_offers_every_pattern_review_regression_1() {
+    let def = tools().into_iter().find(|t| t.name == "redact_mark").unwrap();
+    let description = def.description;
+    assert!(description.contains("ipv4"), "the description must name ipv4: {description}");
+    assert!(description.contains("ipv6"), "the description must name ipv6: {description}");
+    let advertised: Vec<&str> = def.input_schema["properties"]["pattern"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(advertised.contains(&"ipv4"), "the advertised pattern enum must offer ipv4: {advertised:?}");
+    assert!(advertised.contains(&"ipv6"), "the advertised pattern enum must offer ipv6: {advertised:?}");
+
+    let dir = workdir("redact-ipv6-regression-1");
+    std::fs::write(
+        dir.join("addresses.txt"),
+        "valid ::1\nvalid ::\nvalid ::ffff:192.168.0.1\nvalid 1:2:3:4:5:6:7:8\nvalid ::1:2:3:4:5:6:7\nembedded xfe80::1\nembedded fe80::1é\ntoomany ::1:2:3:4:5:6:7:8\ntoomany 1:2:3:4:5:6:7:8::\n",
+    )
+    .unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_create", json!({ "from": "text", "path": "addresses.txt" }))["doc"].as_u64().unwrap();
+    let marked = ok(&mut a, "redact_mark", json!({ "doc": doc, "pattern": "ipv6" }));
+    assert_eq!(marked["marked"], 5, "only the five valid addresses are marked: {marked}");
+    assert_eq!(ok(&mut a, "redact_apply", json!({ "doc": doc }))["applied"], 5);
+    let text = page_text(&mut a, doc)[0].clone();
+    assert!(text.contains("xfe80::1"), "an address embedded after a word character stays: {text:?}");
+    assert!(text.contains("fe80::1é"), "an address embedded before a word character stays: {text:?}");
+    assert!(text.contains("::1:2:3:4:5:6:7:8"), "eight groups with a leading :: stays: {text:?}");
+    assert!(text.contains("1:2:3:4:5:6:7:8::"), "eight groups with a trailing :: stays: {text:?}");
+    assert!(!text.contains("192.168.0.1"), "the IPv4 tail is removed with its IPv6 address: {text:?}");
+    assert!(!text.contains("168.0.1"), "no part of the IPv4 tail is left behind: {text:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(feature = "mcp")]
 #[test]
 fn mcp_compact_lists_the_core_tools_and_two_meta_tools() {
@@ -15703,6 +15734,68 @@ APPLE=1
         }
         assert_eq!(std::fs::read(dir.join(name)).unwrap(), env, "{name} is untouched");
     }
+}
+
+/// A synthetic add-on folder: a verified model, a tampered one named by its file, a duplicate
+/// name reported as shadowed, a broken manifest named in notes; a folder outside the automation
+/// root is refused and the default roots, which lie outside it, are counted, not searched or named.
+#[test]
+fn ocr_models_lists_verifies_and_reports_shadowed_addons() {
+    let dir = workdir("ocr-models");
+    let mut a = auto(&dir);
+    let addons = dir.join("addons");
+    // SHA-256("abc").
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let manifest = "pdfcraft-ocr-model.txt";
+    for (folder, text, data) in [
+        (
+            "a-good",
+            format!("name = good\nengine = ocrs\nlabel = Good\nlanguages = en, de\nversion = 1\nlicence = MIT\nsha256 = m/f.bin {abc}\n"),
+            b"abc",
+        ),
+        ("b-tampered", format!("name = tampered\nengine = tesseract\nsha256 = m/f.bin {abc}\n"), b"abd"),
+        ("c-again", "name = good\nengine = ocrs\n".to_string(), b"abc"),
+        ("d-broken", "name = broken\n".to_string(), b"abc"),
+    ] {
+        std::fs::create_dir_all(addons.join(folder).join("m")).unwrap();
+        std::fs::write(addons.join(folder).join(manifest), text).unwrap();
+        std::fs::write(addons.join(folder).join("m").join("f.bin"), data).unwrap();
+    }
+    let out = ok(&mut a, "ocr_models", json!({ "folder": "addons" }));
+    let models = out["models"].as_array().unwrap();
+    let names: Vec<&str> = models.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert_eq!(names, ["good", "tampered"], "{out}");
+    assert_eq!(models[0]["verified"], true, "{out}");
+    assert_eq!(models[0]["languages"], json!(["en", "de"]));
+    assert_eq!(models[0]["licence"], "MIT");
+    assert_eq!(models[1]["verified"], false);
+    let why = models[1]["unverified"].as_str().unwrap();
+    assert!(why.contains("f.bin") && why.contains(abc), "{why}");
+    let shadowed = out["shadowed"].as_array().unwrap();
+    assert_eq!(shadowed.len(), 1, "{out}");
+    assert!(shadowed[0]["folder"].as_str().unwrap().contains("c-again"), "{out}");
+    assert!(shadowed[0]["shadowed_by"].as_str().unwrap().contains("a-good"), "{out}");
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.contains("d-broken"))), "{out}");
+
+    let unhashed = ok(&mut a, "ocr_models", json!({ "folder": "addons", "verify": false }));
+    assert_eq!(unhashed["models"][0]["verified"], false);
+    assert!(a.call("ocr_models", &json!({ "folder": "../outside" })).is_err());
+    let defaults = ok(&mut a, "ocr_models", json!({}));
+    assert!(defaults["models"].as_array().unwrap().is_empty() && defaults["outside"].as_u64().unwrap() > 0, "{defaults}");
+    assert!(defaults["roots"].as_array().unwrap().is_empty(), "{defaults}");
+}
+
+/// An add-on folder outside the automation root, named by its full path, is refused and its
+/// add-on is not listed.
+#[test]
+fn ocr_models_refuses_an_addon_folder_outside_the_root() {
+    let dir = workdir("ocr-models-root");
+    let away = workdir("ocr-models-away");
+    let mut a = auto(&dir);
+    std::fs::create_dir_all(away.join("far")).unwrap();
+    std::fs::write(away.join("far").join("pdfcraft-ocr-model.txt"), "name = far\nengine = ocrs\n").unwrap();
+    let refused = a.call("ocr_models", &json!({ "folder": away.to_string_lossy() }));
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 #[test]
